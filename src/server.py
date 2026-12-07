@@ -467,11 +467,11 @@ async def create_tag(
     if not _COLOR_RE.fullmatch(color):
         raise ToolError("color must be a hex value like #6B7280")
     org_id = await resolve_org_id()
-    # Papra expects multipart form-data for tag creation.
-    form = {"name": (None, name), "color": (None, color)}
+    # Papra validates tag creation as a JSON body (multipart -> HTTP 415).
+    body = {"name": name, "color": color.upper()}
     if description:
-        form["description"] = (None, description)
-    tag = (await _api("POST", f"/organizations/{org_id}/tags", files=form)).get("tag") or {}
+        body["description"] = description
+    tag = (await _api("POST", f"/organizations/{org_id}/tags", json=body)).get("tag") or {}
     return f"Tag created. ID: {tag.get('id', '?')} | Name: {tag.get('name', name)}"
 
 
