@@ -7,17 +7,23 @@ Lightweight standalone MCP server that gives AI agents document search and retri
 
 ## Architecture
 
-```
-Shared internal network (overlay in Swarm)
+Recommended setup, with an MCP gateway in front:
 
-  papra (:1221) ◄── papra-mcp (:8001) ◄── LiteLLM / MCP client
-                          ▲
-                          └── (optional) reverse proxy ◄── external agents
+```
+  agent A ──key A──┐
+  agent B ──key B──┼──► LiteLLM ──MCP_AUTH_TOKEN──► papra-mcp ──API key──► papra
+  agent C ──key C──┘   (MCP gateway)                 (:8001)                (:1221)
+
+  LiteLLM, papra-mcp and papra share one internal network (overlay in Swarm).
+  LiteLLM handles per-agent keys, access control and central logging.
 ```
 
 - papra-mcp calls Papra's REST API with a Papra **API key** (`PAPRA_API_TOKEN`).
-- Clients call papra-mcp with a separate **bearer token** (`MCP_AUTH_TOKEN`). Every path except `/health` requires it.
-- No ports are published. Clients on the same network use Docker DNS; external access goes through your reverse proxy.
+- The gateway calls papra-mcp with a separate **bearer token** (`MCP_AUTH_TOKEN`). Every path except `/health` requires it. Agents never see this token or the Papra key.
+- Agents authenticate to the gateway with their own keys, so each agent can be allowed or denied this server individually and its tool calls show up under its own key.
+- No ports are published. papra-mcp is reachable only on the internal network.
+
+A gateway is recommended, not required: papra-mcp is a standard streamable-HTTP MCP server, and any MCP client that can send a bearer token can use it directly (see [Direct access without a gateway](#direct-access-without-a-gateway)).
 
 ## Quick start
 
@@ -100,9 +106,18 @@ curl -i http://papra-mcp:8001/mcp                # 401 without a token (auth wor
 4. Under **Environment variables** add `PAPRA_API_TOKEN`, `MCP_AUTH_TOKEN`, `PAPRA_NETWORK`, `PAPRA_MCP_IMAGE`, and optionally `PAPRA_ORG_ID` / `PAPRA_MCP_READ_ONLY`.
 5. **Deploy the stack**.
 
-## LiteLLM integration
+## Recommended: behind LiteLLM as an MCP gateway
 
-Connect over the internal network (no TLS needed). Use the URL **without a trailing slash**: `/mcp/` is redirected to `/mcp`, and redirects can break behind a path-prefixing proxy.
+[LiteLLM](https://docs.litellm.ai/docs/mcp) can proxy and aggregate many MCP servers behind one endpoint. Running papra-mcp behind it gives you:
+
+- **One endpoint for agents**: agents connect to LiteLLM, not to each MCP server.
+- **Per-agent keys**: each agent uses its own LiteLLM virtual key; `MCP_AUTH_TOKEN` stays a secret between LiteLLM and papra-mcp.
+- **Access control**: allow or deny this server (or single tools) per key or team.
+- **Central logging**: every tool call goes through LiteLLM and is attributed to the calling key.
+
+### 1. Register papra-mcp in LiteLLM
+
+LiteLLM reaches papra-mcp over the internal network (no TLS needed). Use the URL **without a trailing slash**: `/mcp/` is redirected to `/mcp`.
 
 ```yaml
 # litellm config.yaml
@@ -111,20 +126,52 @@ mcp_servers:
     url: "http://papra-mcp:8001/mcp"
     transport: "http"
     auth_type: "bearer_token"
-    auth_value: os.environ/PAPRA_MCP_AUTH_TOKEN
+    auth_value: os.environ/PAPRA_MCP_AUTH_TOKEN   # same value as MCP_AUTH_TOKEN
 ```
 
 `auth_type: bearer_token` makes LiteLLM send `Authorization: Bearer <auth_value>`. If your LiteLLM version doesn't resolve `os.environ/` for `auth_value`, put the token in directly or use `static_headers: {Authorization: "Bearer ..."}`.
 
-Via an external reverse proxy instead:
+### 2. Decide which agents may use it
 
-```yaml
-    url: "https://docs.example.com/mcp/papra/mcp"
+Grant the server per key (or per team with `/team/new`) through `object_permission`:
+
+```bash
+curl -X POST "http://litellm:4000/key/generate" \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "key_alias": "invoice-agent",
+        "object_permission": {
+          "mcp_servers": ["papra_documents"],
+          "mcp_tool_permissions": {
+            "papra_documents": ["search_documents", "get_document", "get_document_content"]
+          }
+        }
+      }'
 ```
 
-## Reverse proxy (optional, Caddy)
+`mcp_tool_permissions` is optional and narrows the key to specific tools. Without any `object_permission` lists, a key can reach every MCP server, so set them explicitly (see `require_key_mcp_access_defined` in LiteLLM's [MCP permission docs](https://docs.litellm.ai/docs/mcp_control)). Field names can change between LiteLLM versions; check the docs for yours.
 
-Only needed for clients outside the internal network. Add inside an existing site block:
+To give some agents write access and others read-only, you can also run two instances (one with `PAPRA_MCP_READ_ONLY=true`) and register both in LiteLLM.
+
+### 3. Point agents at LiteLLM
+
+Agents use LiteLLM's MCP endpoint with their own key. To expose only this server, put its name in the path:
+
+```json
+{
+  "url": "http://litellm:4000/papra_documents/mcp",
+  "headers": { "x-litellm-api-key": "Bearer sk-<agent-key>" }
+}
+```
+
+`http://litellm:4000/mcp` serves all MCP servers the key is allowed to use.
+
+## Direct access without a gateway
+
+Any MCP client on the internal network can connect directly to `http://papra-mcp:8001/mcp` with `Authorization: Bearer <MCP_AUTH_TOKEN>`. All such clients share one token and are not distinguished from each other.
+
+For clients outside the network, publish it through a reverse proxy. Caddy example, inside an existing site block:
 
 ```caddyfile
 handle_path /mcp/papra/* {
@@ -132,7 +179,7 @@ handle_path /mcp/papra/* {
 }
 ```
 
-`handle_path` strips `/mcp/papra`, so the external MCP URL is `https://<your-domain>/mcp/papra/mcp`. The server enforces `MCP_AUTH_TOKEN` itself; nothing extra is needed in Caddy. Streaming responses are flushed by Caddy automatically.
+`handle_path` strips `/mcp/papra`, so the external MCP URL is `https://<your-domain>/mcp/papra/mcp`. The server enforces `MCP_AUTH_TOKEN` itself; nothing extra is needed in Caddy. If you use LiteLLM, publish LiteLLM instead and leave papra-mcp internal.
 
 ## Available MCP tools
 
