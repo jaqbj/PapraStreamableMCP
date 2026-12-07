@@ -8,7 +8,7 @@ FROM python:3.12-slim
 
 LABEL org.opencontainers.image.title="papra-streamable-mcp" \
       org.opencontainers.image.description="Lightweight Papra MCP server (streamable HTTP) for AI agents" \
-      org.opencontainers.image.version="1.1.1" \
+      org.opencontainers.image.version="1.2.0" \
       org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

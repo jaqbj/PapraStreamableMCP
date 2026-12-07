@@ -34,14 +34,14 @@ Docker Swarm cannot build images during `docker stack deploy`, so build first:
 ```bash
 git clone https://github.com/<your-user>/PapraStreamableMCP.git
 cd PapraStreamableMCP
-docker build -t papra-streamable-mcp:1.1.1 .
+docker build -t papra-streamable-mcp:1.2.0 .
 ```
 
 On a multi-node swarm, push the image to a registry every node can pull from, and set `PAPRA_MCP_IMAGE`:
 
 ```bash
-docker tag papra-streamable-mcp:1.1.1 ghcr.io/<your-user>/papra-streamable-mcp:1.1.1
-docker push ghcr.io/<your-user>/papra-streamable-mcp:1.1.1
+docker tag papra-streamable-mcp:1.2.0 ghcr.io/<your-user>/papra-streamable-mcp:1.2.0
+docker push ghcr.io/<your-user>/papra-streamable-mcp:1.2.0
 ```
 
 Or let GitHub build it: the included workflow (`.github/workflows/docker-publish.yml`) builds `linux/amd64` and `linux/arm64` images and pushes them to `ghcr.io/<owner>/papra-streamable-mcp` on every push to `main` (tag `main`) and on version tags like `v1.1.0` (tags `1.1.0`, `1.1`, `latest`). New GHCR packages are private: make the package public in its GitHub settings, or run `docker login ghcr.io` on each Swarm node.
@@ -62,10 +62,13 @@ Set at least `PAPRA_API_TOKEN`, `MCP_AUTH_TOKEN` and `PAPRA_NETWORK` (the name o
 | Use | Permissions |
 |-----|-------------|
 | Read-only tools | `documents:read`, `tags:read` |
+| `list_custom_properties`, `get_document_custom_properties` | add `custom-properties:read` |
 | Org auto-discovery and `list_organizations` | `organizations:read` (not needed if `PAPRA_ORG_ID` is set and you don't use `list_organizations`) |
 | `upload_document` | `documents:create` |
-| `update_document`, `add_tag_to_document`, `remove_tag_from_document` | `documents:update` |
-| `create_tag` | `tags:create` |
+| `update_document`, `replace_document_content`, `reprocess_document` | `documents:update` |
+| `add_tag_to_document`, `remove_tag_from_document`, `batch_tag_documents` | `documents:update`, `tags:read` |
+| `set_document_custom_property`, `clear_document_custom_property` | `documents:update`, `custom-properties:read` |
+| `create_tag` / `update_tag` / `delete_tag` | `tags:create` / `tags:update` / `tags:delete` |
 | `delete_document` | `documents:delete` |
 
 Give the key only what you need. For agents that should only read, also set `PAPRA_MCP_READ_ONLY=true`; write tools are then not registered at all.
@@ -95,7 +98,7 @@ docker service logs papra-mcp_papra-mcp          # startup log shows API URL, or
 
 # From any container on the same network:
 curl http://papra-mcp:8001/health
-# {"status":"ok","service":"papra-mcp","version":"1.1.1"}
+# {"status":"ok","service":"papra-mcp","version":"1.2.0"}
 
 curl -i http://papra-mcp:8001/mcp                # 401 without a token (auth works)
 ```
@@ -189,23 +192,34 @@ handle_path /mcp/papra/* {
 
 | Tool | Description |
 |------|-------------|
-| `search_documents(query, page_index?, page_size?)` | Search with Papra filter syntax (`tag:x`, `name:y`, `date:>2024-01-01`) |
+| `search_documents(query, page_index?, page_size?)` | Search with Papra filter syntax (`tag:x`, `name:y`, `date:>2024-01-01`, custom properties like `status:paid` or `has:status`) |
 | `list_recent_documents(page_index?, page_size?, sort_field?, sort_order?)` | Sorted listing without a query |
-| `get_document(document_id)` | Metadata, tags and a 1000-char content preview |
+| `get_document(document_id)` | Metadata, tags, notes and a 1000-char content preview |
 | `get_document_content(document_id, offset?, limit?)` | Full extracted (OCR) text, in chunks |
 | `download_document(document_id)` | Original file, base64-encoded (limited by `MAX_FILE_BYTES`) |
 | `list_tags()` | All tags with IDs and colors |
 | `list_organizations()` | Organizations visible to the API key |
+| `get_statistics()` | Document counts and storage sizes, active and in trash |
+| `get_document_activity(document_id, page_index?, page_size?)` | Document history: created, updated, tagged, untagged |
+| `list_custom_properties()` | Custom property definitions with IDs, types and select options |
+| `get_document_custom_properties(document_id)` | Custom property values set on a document |
 
 ### Write (not registered when `PAPRA_MCP_READ_ONLY=true`)
 
 | Tool | Description |
 |------|-------------|
 | `upload_document(file_base64, filename, ocr_languages?)` | Upload a new document (limited by `MAX_FILE_BYTES`) |
-| `update_document(document_id, name?, content?)` | Rename, or **replace** the searchable text |
+| `update_document(document_id, name?, notes?, document_date?)` | Metadata only: rename, set notes (max 2048 chars, Papra 26.5.0+), set the document date (`YYYY-MM-DD`) |
+| `replace_document_content(document_id, content)` | **Replace** the whole extracted (OCR) text; kept separate because it overwrites what search runs on |
+| `reprocess_document(document_id)` | Re-run OCR on the original file (rate-limited by Papra) |
 | `create_tag(name, color?, description?)` | Create a tag (`color` as `#RRGGBB`) |
+| `update_tag(tag_id, name?, color?, description?)` | Rename a tag or change its color or description |
+| `delete_tag(tag_id)` | Delete a tag (removes it from all documents) |
 | `add_tag_to_document(document_id, tag_id)` | Attach a tag |
 | `remove_tag_from_document(document_id, tag_id)` | Detach a tag |
+| `batch_tag_documents(add_tag_ids?, remove_tag_ids?, document_ids? \| query?)` | Add/remove up to 50 tags on up to 1000 listed documents, or on all documents matching a search |
+| `set_document_custom_property(document_id, property_id, value)` | Set a custom property value (type-dependent: text, number, date, boolean, option IDs) |
+| `clear_document_custom_property(document_id, property_id)` | Remove a custom property value |
 | `delete_document(document_id)` | Move to trash |
 
 Write tools carry MCP annotations (`destructiveHint`, `idempotentHint`) so clients can ask for confirmation. All failures (Papra errors, invalid IDs, size limits) come back as MCP tool errors (`isError: true`) with a short message.
@@ -229,7 +243,7 @@ Compose/stack-only variables:
 | Variable | Description |
 |----------|-------------|
 | `PAPRA_NETWORK` | **Required.** Existing network shared with Papra (and LiteLLM / reverse proxy) |
-| `PAPRA_MCP_IMAGE` | Image to deploy (default `papra-streamable-mcp:1.1.1`) |
+| `PAPRA_MCP_IMAGE` | Image to deploy (default `papra-streamable-mcp:1.2.0`) |
 
 ## Resources
 

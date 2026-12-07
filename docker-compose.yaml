@@ -5,7 +5,7 @@
 
 services:
   papra-mcp:
-    image: ${PAPRA_MCP_IMAGE:-papra-streamable-mcp:1.1.1}
+    image: ${PAPRA_MCP_IMAGE:-papra-streamable-mcp:1.2.0}
     environment:
       - PAPRA_URL=${PAPRA_URL:-http://papra:1221/api}   # Papra service name + port on the shared network
       - PAPRA_API_TOKEN=${PAPRA_API_TOKEN:?PAPRA_API_TOKEN is required}

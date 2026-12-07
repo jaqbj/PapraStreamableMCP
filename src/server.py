@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import sys
-from typing import Annotated, Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional, Union
 
 import httpx
 import uvicorn
@@ -25,7 +25,7 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 # ---------------------------------------------------------------------------
 # Configuration (all via environment variables)
@@ -61,6 +61,7 @@ _org_lock = asyncio.Lock()
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def get_client() -> httpx.AsyncClient:
@@ -291,6 +292,8 @@ async def get_document(document_id: str) -> str:
     ]
     if d.get("documentDate"):
         lines.append(f"Document date: {d['documentDate']}")
+    if d.get("notes"):
+        lines.append(f"Notes: {d['notes']}")
     tags = d.get("tags") or []
     if tags:
         lines.append("Tags: " + ", ".join(f"{t.get('name', '?')} [{t.get('id', '?')}]" for t in tags))
@@ -383,6 +386,110 @@ async def list_organizations() -> str:
     return _truncate(f"Organizations ({len(orgs)}):\n" + "\n".join(lines))
 
 
+@mcp.tool(annotations=READ)
+async def get_statistics() -> str:
+    """Document counts and storage sizes for the organization (active and in trash)."""
+    org_id = await resolve_org_id()
+    s = (await _api("GET", f"/organizations/{org_id}/documents/statistics")).get("organizationStats") or {}
+    return (
+        f"Documents: {s.get('documentsCount', '?')} ({s.get('documentsSize', '?')} bytes)\n"
+        f"In trash: {s.get('deletedDocumentsCount', '?')} ({s.get('deletedDocumentsSize', '?')} bytes)\n"
+        f"Total: {s.get('totalDocumentsCount', '?')} ({s.get('totalDocumentsSize', '?')} bytes)"
+    )
+
+
+@mcp.tool(annotations=READ)
+async def get_document_activity(
+    document_id: str,
+    page_index: PageIndex = 0,
+    page_size: PageSize = 50,
+) -> str:
+    """History of a document: created, updated, tagged, untagged, etc., newest first.
+
+    Args:
+        document_id: The Papra document ID.
+        page_index: Zero-based page index.
+        page_size: Entries per page (1-100).
+    """
+    org_id = await resolve_org_id()
+    data = await _api(
+        "GET",
+        f"/organizations/{org_id}/documents/{_id(document_id, 'document')}/activity",
+        params={"pageIndex": page_index, "pageSize": page_size},
+    )
+    activities = data.get("activities") or []
+    if not activities:
+        return "No activity recorded." if not page_index else "No activity on this page."
+    lines = []
+    for a in activities:
+        line = f"{str(a.get('createdAt') or '?')[:19]} {a.get('event', '?')}"
+        user = a.get("user") or {}
+        if user.get("name") or user.get("id"):
+            line += f" by {user.get('name') or user.get('id')}"
+        tag = a.get("tag") or {}
+        if tag.get("name"):
+            line += f" | tag: {tag['name']}"
+        if a.get("eventData"):
+            line += f" | {a['eventData']}"
+        lines.append(line)
+    return _join_limited(f"Activity for {document_id}, page {page_index + 1}:\n\n", lines)
+
+
+@mcp.tool(annotations=READ)
+async def list_custom_properties() -> str:
+    """List the organization's custom property definitions.
+
+    Shows each property's ID, key, type and (for select types) option IDs,
+    which set_document_custom_property needs. Properties are defined in the
+    Papra UI. Search can filter on them by key, e.g. a select property
+    'status': status:todo, or has:status / -has:status
+    """
+    org_id = await resolve_org_id()
+    defs = (await _api("GET", f"/organizations/{org_id}/custom-properties")).get("propertyDefinitions") or []
+    if not defs:
+        return "No custom properties defined."
+    entries = []
+    for d in defs:
+        entry = f"[{d.get('id', '?')}] {d.get('name', '?')} (key: {d.get('key', '?')}, type: {d.get('type', '?')})"
+        if d.get("description"):
+            entry += f"\n  {d['description']}"
+        options = d.get("options") or []
+        if options:
+            entry += "\n  Options: " + ", ".join(f"{o.get('name', '?')} [{o.get('id', '?')}]" for o in options)
+        entries.append(entry)
+    return _join_limited(f"Custom properties ({len(defs)}):\n\n", entries)
+
+
+def _format_property_value(value: Any) -> str:
+    if isinstance(value, dict):
+        return str(value.get("name") or value.get("optionId") or value.get("id") or value)
+    if isinstance(value, list):
+        return ", ".join(_format_property_value(v) for v in value) or "-"
+    return "-" if value is None else str(value)
+
+
+@mcp.tool(annotations=READ)
+async def get_document_custom_properties(document_id: str) -> str:
+    """Custom property values set on one document.
+
+    Args:
+        document_id: The Papra document ID.
+    """
+    org_id = await resolve_org_id()
+    props = (await _api(
+        "GET",
+        f"/organizations/{org_id}/documents/{_id(document_id, 'document')}/custom-properties",
+    )).get("customProperties") or []
+    if not props:
+        return "No custom property values on this document."
+    lines = [
+        f"{p.get('name', '?')} [{p.get('propertyDefinitionId', '?')}] ({p.get('type', '?')}): "
+        f"{_format_property_value(p.get('value'))}"
+        for p in props
+    ]
+    return _truncate(f"Custom properties of {document_id}:\n" + "\n".join(lines))
+
+
 # ---------------------------------------------------------------------------
 # MCP tools — WRITE (disabled when PAPRA_MCP_READ_ONLY=true)
 # ---------------------------------------------------------------------------
@@ -423,32 +530,93 @@ async def upload_document(
     return f"Uploaded. ID: {doc.get('id', '?')} | Name: {doc.get('name', safe_name)}"
 
 
-@write_tool(destructive=True, idempotent=True)
-async def update_document(
-    document_id: str,
-    name: Optional[Annotated[str, Field(min_length=1, max_length=255)]] = None,
-    content: Optional[str] = None,
-) -> str:
-    """Update a document's name and/or searchable content.
-
-    Warning: 'content' REPLACES the document's extracted (OCR) text entirely.
-
-    Args:
-        document_id: The document ID to update.
-        name: New name (optional).
-        content: New searchable content text (optional; replaces existing text).
-    """
-    body = {k: v for k, v in (("name", name), ("content", content)) if v is not None}
-    if not body:
-        raise ToolError("Nothing to update. Provide 'name' and/or 'content'.")
+async def _patch_document(document_id: str, body: dict) -> dict:
     org_id = await resolve_org_id()
     result = await _api(
         "PATCH",
         f"/organizations/{org_id}/documents/{_id(document_id, 'document')}",
         json=body,
     )
-    doc = result.get("document") or {}
-    return f"Updated. ID: {doc.get('id', document_id)} | Name: {doc.get('name', '?')}"
+    return result.get("document") or {}
+
+
+@write_tool(idempotent=True)
+async def update_document(
+    document_id: str,
+    name: Optional[Annotated[str, Field(min_length=1, max_length=255)]] = None,
+    notes: Optional[Annotated[str, Field(max_length=2048)]] = None,
+    document_date: Optional[str] = None,
+) -> str:
+    """Update a document's metadata: name, notes and/or document date.
+
+    Never touches the document's file or extracted text (see
+    replace_document_content for that). 'notes' replaces existing notes:
+    read them with get_document first if you want to append.
+
+    Args:
+        document_id: The document ID to update.
+        name: New name (optional).
+        notes: Free-text notes, e.g. a short summary (optional; max 2048 chars;
+            empty string clears them; requires Papra 26.5.0+).
+        document_date: Date the document refers to, e.g. an invoice or letter
+            date, as YYYY-MM-DD (optional; empty string clears it).
+    """
+    body: dict[str, Any] = {}
+    if name is not None:
+        body["name"] = name
+    if notes is not None:
+        body["notes"] = notes
+    if document_date is not None:
+        if document_date == "":
+            body["documentDate"] = None
+        elif _DATE_RE.fullmatch(document_date):
+            body["documentDate"] = document_date
+        else:
+            raise ToolError("document_date must be YYYY-MM-DD (or empty to clear)")
+    if not body:
+        raise ToolError("Nothing to update. Provide 'name', 'notes' and/or 'document_date'.")
+    doc = await _patch_document(document_id, body)
+    return f"Updated {', '.join(body)}. ID: {doc.get('id', document_id)} | Name: {doc.get('name', '?')}"
+
+
+@write_tool(destructive=True, idempotent=True)
+async def replace_document_content(
+    document_id: str,
+    content: Annotated[str, Field(min_length=1)],
+) -> str:
+    """REPLACE a document's entire extracted (OCR) text, which search runs on.
+
+    Destructive: the current text is overwritten and cannot be restored except
+    by reprocess_document (re-running OCR). Only use this to fix bad OCR output
+    with a full corrected text. To add a summary, use update_document's
+    'notes' instead.
+
+    Args:
+        document_id: The document ID.
+        content: The complete new text (not a fragment or a diff).
+    """
+    doc = await _patch_document(document_id, {"content": content})
+    return f"Content replaced ({len(content)} chars). ID: {doc.get('id', document_id)}"
+
+
+@write_tool(destructive=True)
+async def reprocess_document(document_id: str) -> str:
+    """Re-run text extraction (OCR) on a document's original file.
+
+    Use it when the extracted text is empty or garbled. The new text replaces
+    the current text, including manual edits, once the background job finishes.
+    Papra rate-limits this and the instance may have it disabled.
+
+    Args:
+        document_id: The document ID.
+    """
+    org_id = await resolve_org_id()
+    await _api(
+        "POST",
+        f"/organizations/{org_id}/documents/{_id(document_id, 'document')}/reprocess",
+        expect_json=False,
+    )
+    return f"Reprocessing scheduled for document {document_id}; check get_document_content later."
 
 
 @write_tool()
@@ -473,6 +641,141 @@ async def create_tag(
         body["description"] = description
     tag = (await _api("POST", f"/organizations/{org_id}/tags", json=body)).get("tag") or {}
     return f"Tag created. ID: {tag.get('id', '?')} | Name: {tag.get('name', name)}"
+
+
+@write_tool(idempotent=True)
+async def update_tag(
+    tag_id: str,
+    name: Optional[Annotated[str, Field(min_length=1, max_length=64)]] = None,
+    color: Optional[str] = None,
+    description: Optional[Annotated[str, Field(max_length=256)]] = None,
+) -> str:
+    """Rename a tag, or change its color or description.
+
+    Args:
+        tag_id: The tag ID (see list_tags).
+        name: New name (optional).
+        color: New hex color like #6B7280 (optional).
+        description: New description (optional; empty string clears it).
+    """
+    body: dict[str, Any] = {}
+    if name is not None:
+        body["name"] = name
+    if color is not None:
+        if not _COLOR_RE.fullmatch(color):
+            raise ToolError("color must be a hex value like #6B7280")
+        body["color"] = color.upper()
+    if description is not None:
+        body["description"] = description
+    if not body:
+        raise ToolError("Nothing to update. Provide 'name', 'color' and/or 'description'.")
+    org_id = await resolve_org_id()
+    result = await _api("PUT", f"/organizations/{org_id}/tags/{_id(tag_id, 'tag')}", json=body)
+    tag = result.get("tag") or {}
+    return f"Tag updated. ID: {tag.get('id', tag_id)} | Name: {tag.get('name', '?')} | Color: {tag.get('color', '?')}"
+
+
+@write_tool(destructive=True, idempotent=True)
+async def delete_tag(tag_id: str) -> str:
+    """Delete a tag from the organization. It is removed from every document.
+
+    Args:
+        tag_id: The tag ID (see list_tags).
+    """
+    org_id = await resolve_org_id()
+    await _api("DELETE", f"/organizations/{org_id}/tags/{_id(tag_id, 'tag')}", expect_json=False)
+    return f"Tag {tag_id} deleted."
+
+
+@write_tool(destructive=True, idempotent=True)
+async def batch_tag_documents(
+    add_tag_ids: Optional[Annotated[list[str], Field(max_length=50)]] = None,
+    remove_tag_ids: Optional[Annotated[list[str], Field(max_length=50)]] = None,
+    document_ids: Optional[Annotated[list[str], Field(min_length=1, max_length=1000)]] = None,
+    query: Optional[Annotated[str, Field(min_length=1, max_length=500)]] = None,
+) -> str:
+    """Add and/or remove tags on many documents in one call.
+
+    Target documents either by explicit IDs or by a search query (same syntax
+    as search_documents; run search_documents first to see how many match).
+    Give exactly one of document_ids or query.
+
+    Args:
+        add_tag_ids: Tag IDs to add (up to 50).
+        remove_tag_ids: Tag IDs to remove (up to 50; must not overlap add_tag_ids).
+        document_ids: Up to 1000 document IDs.
+        query: Search query selecting every matching document.
+    """
+    if (document_ids is None) == (query is None):
+        raise ToolError("Give exactly one of 'document_ids' or 'query'.")
+    if not add_tag_ids and not remove_tag_ids:
+        raise ToolError("Give at least one tag ID in 'add_tag_ids' or 'remove_tag_ids'.")
+    add = [_id(t, "tag") for t in add_tag_ids or []]
+    remove = [_id(t, "tag") for t in remove_tag_ids or []]
+    if set(add) & set(remove):
+        raise ToolError("'add_tag_ids' and 'remove_tag_ids' must not overlap.")
+    target = (
+        {"documentIds": [_id(d, "document") for d in document_ids]}
+        if document_ids is not None
+        else {"query": query}
+    )
+    org_id = await resolve_org_id()
+    await _api(
+        "POST",
+        f"/organizations/{org_id}/documents/batch/tags",
+        json={"filter": target, "addTagIds": add, "removeTagIds": remove},
+        expect_json=False,
+    )
+    scope = f"{len(document_ids)} document(s)" if document_ids is not None else f"documents matching {query!r}"
+    return f"Batch tagging applied to {scope}: +{len(add)} tag(s), -{len(remove)} tag(s)."
+
+
+@write_tool(idempotent=True)
+async def set_document_custom_property(
+    document_id: str,
+    property_id: str,
+    value: Union[bool, int, float, str, list[str]],
+) -> str:
+    """Set a custom property value on a document (overwrites the current value).
+
+    Call list_custom_properties first for property IDs, types and option IDs.
+    The value's form depends on the property type:
+      text: string | number: number | date: "YYYY-MM-DD" | boolean: true/false
+      select: one option ID | multi_select: list of option IDs
+      user_relation: list of user IDs | document_relation: list of document IDs
+
+    Args:
+        document_id: The document ID.
+        property_id: The custom property definition ID (cpd_...).
+        value: The new value, shaped as above.
+    """
+    org_id = await resolve_org_id()
+    await _api(
+        "PUT",
+        f"/organizations/{org_id}/documents/{_id(document_id, 'document')}"
+        f"/custom-properties/{_id(property_id, 'custom property')}",
+        json={"value": value},
+        expect_json=False,
+    )
+    return f"Custom property {property_id} set on document {document_id}."
+
+
+@write_tool(destructive=True, idempotent=True)
+async def clear_document_custom_property(document_id: str, property_id: str) -> str:
+    """Remove a custom property value from a document.
+
+    Args:
+        document_id: The document ID.
+        property_id: The custom property definition ID (cpd_...).
+    """
+    org_id = await resolve_org_id()
+    await _api(
+        "DELETE",
+        f"/organizations/{org_id}/documents/{_id(document_id, 'document')}"
+        f"/custom-properties/{_id(property_id, 'custom property')}",
+        expect_json=False,
+    )
+    return f"Custom property {property_id} cleared on document {document_id}."
 
 
 @write_tool(idempotent=True)
