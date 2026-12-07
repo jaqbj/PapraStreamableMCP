@@ -1,0 +1,7 @@
+# PapraStreamableMCP — optional external access.
+# Add inside an existing site block, e.g.:  docs.example.com { ... }
+# The MCP server enforces its own bearer token (MCP_AUTH_TOKEN).
+
+handle_path /mcp/papra/* {
+    reverse_proxy papra-mcp:8001
+}

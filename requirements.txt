@@ -1,0 +1,5 @@
+# Bounded ranges; for fully reproducible builds generate a lock with hashes:
+#   pip-compile --generate-hashes -o requirements.lock requirements.txt
+mcp>=1.10,<2
+httpx>=0.28,<0.29
+uvicorn>=0.30,<1

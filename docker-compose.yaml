@@ -1,0 +1,38 @@
+# Docker Swarm stack:  docker stack deploy -c docker-compose.yaml papra-mcp
+# Also works with:     docker compose up -d   (for local testing)
+#
+# Swarm cannot build images: build and push first (see README), then set PAPRA_MCP_IMAGE.
+
+services:
+  papra-mcp:
+    image: ${PAPRA_MCP_IMAGE:-papra-streamable-mcp:1.1.0}
+    environment:
+      - PAPRA_URL=${PAPRA_URL:-http://papra:1221/api}   # Papra service name + port on the shared network
+      - PAPRA_API_TOKEN=${PAPRA_API_TOKEN:?PAPRA_API_TOKEN is required}
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:?MCP_AUTH_TOKEN is required}
+      - PAPRA_ORG_ID=${PAPRA_ORG_ID:-}
+      - PAPRA_MCP_READ_ONLY=${PAPRA_MCP_READ_ONLY:-false}
+      - MAX_RESULT_CHARS=${MAX_RESULT_CHARS:-4000}
+      - MAX_FILE_BYTES=${MAX_FILE_BYTES:-10485760}
+    networks:
+      - papra_net
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+      # Optional: pin to a node (e.g. when using a local, unpushed image)
+      # placement:
+      #   constraints:
+      #     - node.hostname == your-node-hostname
+      resources:
+        limits:
+          memory: 160M
+          cpus: "0.50"
+        reservations:
+          memory: 64M
+
+networks:
+  papra_net:
+    external: true
+    name: ${PAPRA_NETWORK:?PAPRA_NETWORK is required (the existing network Papra is attached to)}
