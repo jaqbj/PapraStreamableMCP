@@ -44,6 +44,8 @@ docker tag papra-streamable-mcp:1.1.0 ghcr.io/<your-user>/papra-streamable-mcp:1
 docker push ghcr.io/<your-user>/papra-streamable-mcp:1.1.0
 ```
 
+Or let GitHub build it: the included workflow (`.github/workflows/docker-publish.yml`) builds `linux/amd64` and `linux/arm64` images and pushes them to `ghcr.io/<owner>/papra-streamable-mcp` on every push to `main` (tag `main`) and on version tags like `v1.1.0` (tags `1.1.0`, `1.1`, `latest`). New GHCR packages are private: make the package public in its GitHub settings, or run `docker login ghcr.io` on each Swarm node.
+
 On a single node (or when you pin the service to the node that built the image with the commented-out `placement` block in `docker-compose.yaml`), the local image is enough.
 
 ### 2. Configure
