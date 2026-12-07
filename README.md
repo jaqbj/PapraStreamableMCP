@@ -34,14 +34,14 @@ Docker Swarm cannot build images during `docker stack deploy`, so build first:
 ```bash
 git clone https://github.com/<your-user>/PapraStreamableMCP.git
 cd PapraStreamableMCP
-docker build -t papra-streamable-mcp:1.1.0 .
+docker build -t papra-streamable-mcp:1.1.1 .
 ```
 
 On a multi-node swarm, push the image to a registry every node can pull from, and set `PAPRA_MCP_IMAGE`:
 
 ```bash
-docker tag papra-streamable-mcp:1.1.0 ghcr.io/<your-user>/papra-streamable-mcp:1.1.0
-docker push ghcr.io/<your-user>/papra-streamable-mcp:1.1.0
+docker tag papra-streamable-mcp:1.1.1 ghcr.io/<your-user>/papra-streamable-mcp:1.1.1
+docker push ghcr.io/<your-user>/papra-streamable-mcp:1.1.1
 ```
 
 Or let GitHub build it: the included workflow (`.github/workflows/docker-publish.yml`) builds `linux/amd64` and `linux/arm64` images and pushes them to `ghcr.io/<owner>/papra-streamable-mcp` on every push to `main` (tag `main`) and on version tags like `v1.1.0` (tags `1.1.0`, `1.1`, `latest`). New GHCR packages are private: make the package public in its GitHub settings, or run `docker login ghcr.io` on each Swarm node.
@@ -95,7 +95,7 @@ docker service logs papra-mcp_papra-mcp          # startup log shows API URL, or
 
 # From any container on the same network:
 curl http://papra-mcp:8001/health
-# {"status":"ok","service":"papra-mcp","version":"1.1.0"}
+# {"status":"ok","service":"papra-mcp","version":"1.1.1"}
 
 curl -i http://papra-mcp:8001/mcp                # 401 without a token (auth works)
 ```
@@ -229,7 +229,7 @@ Compose/stack-only variables:
 | Variable | Description |
 |----------|-------------|
 | `PAPRA_NETWORK` | **Required.** Existing network shared with Papra (and LiteLLM / reverse proxy) |
-| `PAPRA_MCP_IMAGE` | Image to deploy (default `papra-streamable-mcp:1.1.0`) |
+| `PAPRA_MCP_IMAGE` | Image to deploy (default `papra-streamable-mcp:1.1.1`) |
 
 ## Resources
 
